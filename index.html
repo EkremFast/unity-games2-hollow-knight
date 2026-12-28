@@ -53,6 +53,8 @@
 
         #fps { position: fixed; top: 12px; left: 12px; font: bold 14px monospace; text-shadow: 0 0 4px #000; z-index: 20 }
 
+        #rest { position: fixed; bottom: 8px; left: 10px; font-size: 12px; color: #9cc; opacity: .7; z-index: 20; pointer-events: none }
+
         #bar { position: fixed; top: 12px; right: 12px; display: flex; gap: 8px; z-index: 20 }
 
         #bar button {
@@ -84,6 +86,7 @@
     <canvas id="unity-canvas" tabindex="-1"></canvas>
 
     <div id="fps" hidden></div>
+    <div id="rest" hidden></div>
 
     <div id="bar" hidden>
         <button id="quality-btn"></button>
@@ -113,7 +116,7 @@
             return Math.min(window.devicePixelRatio || 1, QUALITY[quality] / window.innerHeight);
         }
 
-        /* DOWNLOAD: each part is saved on the device, so the game only downloads once */
+        /* DOWNLOAD: each part is saved on the device, so nothing downloads twice */
 
         const CACHE = "hollow-knight-files-v1";
         const PART = 20866662;
@@ -127,19 +130,24 @@
         const dataParts = parts("hktruffled.data", 45, 8756670);
         const wasmParts = parts("hktruffled.wasm", 2, 9390603);
         const allParts = [...dataParts, ...wasmParts];
-        const total = allParts.reduce((n, p) => n + p.size, 0);
+        const sizeOf = list => list.reduce((n, p) => n + p.size, 0);
 
-        let loaded = 0, downloading = false;
+        // what the game reads before the menu, the rest is downloaded while playing
+        const startParts = [...wasmParts, ...[1, 2, 3, 29, 30, 31, 32, 44, 45].map(n => dataParts[n - 1])];
+        // the first areas of the game, wanted soonest after that
+        const soonParts = [42, 43].map(n => dataParts[n - 1]);
+
+        let loaded = 0, total = sizeOf(startParts), downloading = false;
 
         function addProgress(n) {
             loaded += n;
             if (downloading && n > 0) recent.push([performance.now(), n]);
-            pf.style.width = (loaded / total * 100) + "%";
+            if (!playing) pf.style.width = (loaded / total * 100) + "%";
         }
 
         /* STATUS TEXT: updates every second, even when no data is arriving */
 
-        let recent = [], starting = 0;
+        let recent = [], starting = 0, playing = false;
 
         function timeLeft(s) {
             if (s < 60) return "less than a minute left";
@@ -150,8 +158,13 @@
         function showStatus() {
             const now = performance.now(), detail = $("detail");
 
+            if (playing) {
+                $("rest").textContent = `Downloading the rest while you play: ${Math.floor(loaded / total * 100)}%`;
+                return;
+            }
+
             if (starting) {
-                lt.textContent = "Download done! Starting the game...";
+                lt.textContent = "Ready! Starting the game...";
                 detail.textContent = `This can take a minute or two, please wait (${Math.round((now - starting) / 1000)}s)`;
                 return;
             }
@@ -236,19 +249,144 @@
             return blob;
         }
 
-        async function getAll() {
-            let cache = null;
-            try { cache = await caches.open(CACHE); } catch (e) {}
-            const blobs = new Map(), queue = [...allParts];
-            // only 4 at a time, to go easy on memory and Wi-Fi
-            await Promise.all(Array.from({ length: 4 }, async () => {
+        const ready = new Map();   // part -> its file on this device
+        let cache = null;
+
+        async function getParts(list, atOnce) {
+            const queue = list.filter(p => !ready.has(p));
+            await Promise.all(Array.from({ length: atOnce }, async () => {
                 while (queue.length) {
                     const part = queue.shift();
-                    blobs.set(part, await getPart(cache, part));
+                    ready.set(part, await getPart(cache, part));
                 }
             }));
-            const join = (list, type) => URL.createObjectURL(new Blob(list.map(p => blobs.get(p)), { type }));
-            return [join(dataParts, "application/octet-stream"), join(wasmParts, "application/wasm")];
+        }
+
+        /* LAZY LOADING
+           The game data stays on disk. Unity asks for a file position, and only
+           that 1 MB piece is brought into memory. Old pieces are thrown away. */
+
+        const CHUNK = 1048576, MAX_CHUNKS = 16;
+        const dataSize = sizeOf(dataParts);
+        const chunks = new Map();
+
+        // Unity can't wait for a normal download in the middle of a read, so this one blocks
+        function readNow(url, range, size) {
+            for (let attempt = 1; ; attempt++) {
+                try {
+                    const x = new XMLHttpRequest();
+                    x.open("GET", url, false);
+                    // after 2 bad tries, ask for the whole file instead of a piece
+                    if (range && attempt <= 2) x.setRequestHeader("Range", `bytes=${range[0]}-${range[1] - 1}`);
+                    x.overrideMimeType("text/plain; charset=x-user-defined");
+                    x.send();
+                    let text = x.responseText;
+                    // size check: a compressed copy of the file would give the wrong bytes
+                    const partial = x.status === 206 && (x.getResponseHeader("Content-Range") || "").endsWith("/" + size);
+                    if (range && !partial) {
+                        if (x.status === 200 && text.length === size) text = text.slice(range[0], range[1]);
+                        else throw new Error("bad reply " + x.status);
+                    }
+                    if (range ? text.length !== range[1] - range[0] : x.status !== 200) throw new Error("bad reply " + x.status);
+                    const out = new Uint8Array(text.length);
+                    for (let i = 0; i < out.length; i++) out[i] = text.charCodeAt(i);
+                    return out;
+                } catch (e) {
+                    if (attempt < 5) continue;
+                    if (!range) throw e;
+                    // this pauses the game instead of crashing it
+                    alert("The internet connection was lost. Check the Wi-Fi, then press OK to try again.");
+                    attempt = 0;
+                }
+            }
+        }
+
+        // read bytes from..to of one part, from disk if it's there, otherwise from the internet
+        function readPart(part, from, to) {
+            const blob = ready.get(part);
+            if (blob) {
+                const url = URL.createObjectURL(blob.slice(from, to));
+                try {
+                    const bytes = readNow(url);
+                    if (bytes.length === to - from) return bytes;
+                } catch (e) {
+                    ready.delete(part);
+                } finally {
+                    URL.revokeObjectURL(url);
+                }
+            }
+            return readNow(part.url, [from, to], part.size);
+        }
+
+        function getChunk(n) {
+            let c = chunks.get(n);
+            if (c) {
+                chunks.delete(n);
+            } else {
+                const start = n * CHUNK, end = Math.min(start + CHUNK, dataSize);
+                c = new Uint8Array(end - start);
+                for (let pos = start; pos < end;) {
+                    const i = Math.floor(pos / PART), from = pos - i * PART, to = Math.min(from + end - pos, dataParts[i].size);
+                    c.set(readPart(dataParts[i], from, to), pos - start);
+                    pos += to - from;
+                }
+            }
+            chunks.set(n, c);   // newest goes last
+            if (chunks.size > MAX_CHUNKS) chunks.delete(chunks.keys().next().value);
+            return c;
+        }
+
+        function readData(pos, length, out, at) {
+            const end = pos + length;
+            while (pos < end) {
+                const n = Math.floor(pos / CHUNK), from = pos - n * CHUNK, c = getChunk(n);
+                const piece = c.subarray(from, Math.min(c.length, from + end - pos));
+                out.set(piece, at);
+                at += piece.length;
+                pos += piece.length;
+            }
+        }
+
+        // the list of files at the start of the game data
+        function listFiles() {
+            const head = new Uint8Array(20);
+            readData(0, 20, head, 0);
+            const size = new DataView(head.buffer).getUint32(16, true), table = new Uint8Array(size), view = new DataView(table.buffer);
+            readData(0, size, table, 0);
+            const files = [];
+            for (let p = 20; p < size;) {
+                const nameLength = view.getUint32(p + 8, true);
+                files.push({
+                    offset: view.getUint32(p, true),
+                    size: view.getUint32(p + 4, true),
+                    name: new TextDecoder().decode(table.subarray(p + 12, p + 12 + nameLength))
+                });
+                p += 12 + nameLength;
+            }
+            return files;
+        }
+
+        function addFiles(Module) {
+            for (const { name, offset, size } of listFiles()) {
+                for (let i = name.indexOf("/") + 1; i > 0; i = name.indexOf("/", i) + 1)
+                    Module.FS_createPath(name.substring(0, name.lastIndexOf("/", i - 2) + 1), name.substring(name.lastIndexOf("/", i - 2) + 1, i - 1), true, true);
+
+                const lazy = /\.(unity3d|resource)$/.test(name);
+                const bytes = new Uint8Array(lazy ? 0 : size);
+                if (!lazy) readData(offset, size, bytes, 0);
+                const node = Module.FS_createDataFile(name, null, bytes, true, true, true);
+                if (!lazy) continue;
+
+                node.usedBytes = size;
+                node.stream_ops = Object.assign({}, node.stream_ops, {
+                    read(stream, buffer, at, length, position) {
+                        const n = Math.min(size - position, length);
+                        if (n <= 0) return 0;
+                        readData(offset + position, n, buffer, at);
+                        return n;
+                    }
+                });
+            }
         }
 
         /* START */
@@ -263,10 +401,18 @@
         }
 
         async function start() {
-            $("tip").textContent = "The first time is slow because the game is big. After that it's saved on this device and loads much faster."
+            $("tip").textContent = "The game starts before everything is downloaded. The rest downloads while you play and is saved on this device."
                 + (weak ? " Close other tabs and apps so it has enough memory." : "");
 
-            const [dataUrl, codeUrl] = await getAll();
+            try { cache = await caches.open(CACHE); } catch (e) {}
+            await getParts(startParts, weak ? 2 : 4);
+
+            // Unity gets an empty pack here, the real files are added by addFiles
+            const empty = new Uint8Array(20);
+            empty.set(new TextEncoder().encode("UnityWebData1.0\0"));
+            new DataView(empty.buffer).setUint32(16, 20, true);
+            const dataUrl = URL.createObjectURL(new Blob([empty]));
+            const codeUrl = URL.createObjectURL(new Blob(wasmParts.map(p => ready.get(p)), { type: "application/wasm" }));
             starting = performance.now();
             showStatus();
 
@@ -281,6 +427,7 @@
             const unity = await createUnityInstance(cv, {
                 dataUrl,
                 codeUrl,
+                preRun: [addFiles],
                 frameworkUrl: "Build/hktruffled.framework.js",
                 streamingAssetsUrl: "StreamingAssets",
                 companyName: "Team Cherry",
@@ -307,10 +454,31 @@
             };
 
             applyQuality();
-            clearInterval(statusTimer);
             $("loader").hidden = true;
             showBar();
             cv.focus();
+            getRest();
+        }
+
+        async function getRest() {
+            playing = true;
+            for (;;) {
+                const list = [...new Set([...soonParts, ...dataParts])].filter(p => !ready.has(p));
+                if (!list.length) break;
+                loaded = 0;
+                total = sizeOf(list);
+                downloading = false;
+                try {
+                    // show the message only if something really has to be downloaded
+                    const showSoon = setInterval(() => { $("rest").hidden = !downloading; }, 1000);
+                    try { await getParts(list, 2); } finally { clearInterval(showSoon); }
+                } catch (e) {
+                    console.warn("Download stopped, trying again soon", e);
+                    await new Promise(ok => setTimeout(ok, 10000));
+                }
+            }
+            clearInterval(statusTimer);
+            $("rest").hidden = true;
         }
 
         /* BUTTONS: hidden while playing, move the mouse or touchpad to show them */

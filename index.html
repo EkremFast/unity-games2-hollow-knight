@@ -70,10 +70,47 @@
         #bar button:hover { background: #333 }
 
         [hidden] { display: none !important }
+  /* ---- the loading screen ---- */
+  .clock-load { position: fixed; inset: 0; z-index: 9; background: #070506; transition: opacity .3s; }
+  .clock-load[hidden] { display: none; }
+  .clock-load.bye { opacity: 0; pointer-events: none; }
+  .clock-load svg { position: absolute; right: 34px; bottom: 30px; width: 128px; height: 128px; } /* change the size and corner here */
     </style>
 </head>
 
 <body>
+
+<!-- ---- the clock. Copy this whole div ---- -->
+<div class="clock-load" id="clockLoad" role="status" aria-label="Loading" hidden>
+<svg viewBox="-14 -12 440 440" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+  <!-- front of the case -->
+  <path d="M190 77L251 84L297 125L315 188L302 255L255 308L190 330L124 324L76 282L59 225L78 150L127 98Z"/>
+  <!-- glass -->
+  <path d="M188 102L240 107L281 139L297 190L288 250L243 295L190 312L136 303L99 268L86 215L99 160L139 119Z"/>
+  <!-- side of the case and its corners -->
+  <path d="M251 84L265 83L314 122L331 143L351 206L334 282L282 341L218 362M190 361L165 358L133 349L80 300L76 282"/>
+  <path d="M297 125L314 122M315 188L351 206M302 255L334 282M255 308L282 341M190 330L195 350M124 324L133 349"/>
+  <!-- hand -->
+  <path d="M231 122L236 125L198 206L188 200Z" fill="#fff" stroke-width="2"/><path d="M182 199L194 197L200 205L196 214L184 215L179 207Z" fill="#fff" stroke-width="2"/>
+  <!-- shine -->
+  <path d="M125 114L131 120L99 154L92 148Z" fill="#fff" stroke-width="2"/>
+  <!-- left bell -->
+  <path d="M157 86L150 80L157 45L162 33L192 21M235 25L254 38L260 60L263 70L258 82"/>
+  <path d="M192 21L228 19L235 25L236 49L190 46Z"/><path d="M155.500 55L190 46M236 49L260 60M194 20L197 12L216 12L218 18"/>
+  <!-- handle -->
+  <path d="M218 16L240 12L262 4L276 1L300 2L332 15L353 35L361 60L371 79M231 22L247 20L271 12L299 13L324 24L343 42L351 62L362 83"/>
+  <!-- hammer -->
+  <path d="M275 60L296 67" stroke-width="8"/><path d="M283 66L273 88" stroke-width="6"/>
+  <!-- right bell -->
+  <path d="M328 66L299 79L301 85L360 171L382 151L386 130L379 110"/>
+  <path d="M328 66L346 70L362 83L378 104L368 119L342 87Z"/><path d="M342 87L362 83M368 119L340 140"/>
+  <path d="M371 79L381 81L390 94L389 107L379 110"/>
+  <!-- legs -->
+  <path d="M72 281L23 315L25 321L42 328L51 326L80 300"/>
+  <path d="M134 351L125 371L142 383L152 383L164 358M142 382L152 356"/>
+  <path d="M193 350L186 402L211 416L219 350ZM205 350L201 410"/>
+</svg>
+</div>
 
     <div id="loader">
         <div id="title">Hollow Knight</div>
@@ -96,6 +133,58 @@
     </div>
 
     <script>
+
+// ClockLoad.show()  puts the loading screen up
+// ClockLoad.hide()  fades it away
+const ClockLoad = (() => {
+  const LINE_TIME = 0.75;   // seconds to draw one line
+  const LINE_GAP  = 0.032;  // seconds between one line starting and the next
+  const HAND_AT   = 1.5;    // when the hand starts moving
+  const TICK      = 0.125;  // seconds for one tick (smaller = faster)
+  const STEP      = 15;     // how far one tick turns the hand
+
+  const box = document.getElementById('clockLoad'), svg = box.querySelector('svg');
+  const lines = [], solid = [];
+
+  // cut the drawing into single lines so each one can draw itself
+  for (const p of [...svg.querySelectorAll('path')]) {
+    if (p.getAttribute('fill') === '#fff') { solid.push(p); continue; }
+    for (const d of p.getAttribute('d').split(/(?=M)/)) {
+      const line = p.cloneNode();
+      line.setAttribute('d', d);
+      line.setAttribute('pathLength', 1);
+      line.setAttribute('stroke-dasharray', '1 2');
+      p.before(line); lines.push(line);
+    }
+    p.remove();
+  }
+
+  // the first two solid shapes are the hand and its middle, so they turn together
+  const hand = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  hand.append(solid[0], solid[1]); svg.append(hand);
+
+  const ease = t => t <= 0 ? 0 : t >= 1 ? 1 : 1 - (1 - t) ** 3;
+  let raf = 0, start = 0, timer = 0;
+
+  function draw(t) { // t = seconds since it appeared
+    lines.forEach((line, i) => {
+      const k = ease((t - i * LINE_GAP) / LINE_TIME);
+      line.style.opacity = k > 0 ? 1 : 0;
+      line.setAttribute('stroke-dashoffset', 1 - k);
+    });
+    solid.forEach(s => { s.style.opacity = ease((t - 1.1) / 0.4); });
+    const n = Math.max(0, (t - HAND_AT) / TICK), whole = Math.floor(n);
+    hand.setAttribute('transform', 'rotate(' + (whole + ease((n - whole) / 0.7)) * STEP % 360 + ' 190 206)');
+  }
+  function frame(now) { draw((now - start) / 1000); raf = requestAnimationFrame(frame); }
+
+  return {
+    show() { clearTimeout(timer); cancelAnimationFrame(raf); box.hidden = false; box.classList.remove('bye'); start = performance.now(); draw(0); raf = requestAnimationFrame(frame); },
+    hide() { box.classList.add('bye'); clearTimeout(timer); timer = setTimeout(() => { cancelAnimationFrame(raf); box.hidden = true; }, 320); }
+  };
+})();
+
+ClockLoad.show();
 
         const $ = id => document.getElementById(id);
         const cv = $("unity-canvas"), lt = $("loading-text"), pf = $("progress-fill"), bar = $("bar");
@@ -394,6 +483,7 @@
         function fail(e) {
             console.error(e);
             clearInterval(statusTimer);
+            ClockLoad.hide();
             $("detail").textContent = "";
             $("loader").hidden = false;
             lt.textContent = "The game could not start: " + (e && e.message || e);
@@ -455,6 +545,7 @@
 
             applyQuality();
             $("loader").hidden = true;
+            ClockLoad.hide();
             showBar();
             cv.focus();
             getRest();

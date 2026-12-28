@@ -74,6 +74,8 @@
   .clock-load { position: fixed; inset: 0; z-index: 9; background: #070506; transition: opacity .3s; }
   .clock-load[hidden] { display: none; }
   .clock-load.bye { opacity: 0; pointer-events: none; }
+  .clock-load svg, #loader { transition: opacity .3s; }
+  .clock-load.clock-gone svg, #loader.clock-gone { opacity: 0; }
   .clock-load svg { position: absolute; right: 34px; bottom: 30px; width: 128px; height: 128px; } /* change the size and corner here */
     </style>
 </head>
@@ -141,6 +143,7 @@ const ClockLoad = (() => {
   const LINE_GAP  = 0.032;  // seconds between one line starting and the next
   const HAND_AT   = 1.5;    // when the hand starts moving
   const TICK      = 0.125;  // seconds for one tick (smaller = faster)
+  const STAY      = 0.8;    // seconds the background stays after the clock has faded away
   const STEP      = 15;     // how far one tick turns the hand
 
   const box = document.getElementById('clockLoad'), svg = box.querySelector('svg');
@@ -179,8 +182,18 @@ const ClockLoad = (() => {
   function frame(now) { draw((now - start) / 1000); raf = requestAnimationFrame(frame); }
 
   return {
-    show() { clearTimeout(timer); cancelAnimationFrame(raf); box.hidden = false; box.classList.remove('bye'); start = performance.now(); draw(0); raf = requestAnimationFrame(frame); },
-    hide() { box.classList.add('bye'); clearTimeout(timer); timer = setTimeout(() => { cancelAnimationFrame(raf); box.hidden = true; }, 320); }
+    show() { clearTimeout(timer); cancelAnimationFrame(raf); box.hidden = false; box.classList.remove('bye', 'clock-gone'); start = performance.now(); draw(0); raf = requestAnimationFrame(frame); },
+    hide() {
+      box.classList.add('clock-gone');              // 1. the clock fades (0.3s)
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        cancelAnimationFrame(raf);
+        timer = setTimeout(() => {                  // 2. only the background, for STAY seconds
+          box.classList.add('bye');                 // 3. the background fades (0.3s)
+          timer = setTimeout(() => { box.hidden = true; }, 320);
+        }, STAY * 1000);
+      }, 300);
+    }
   };
 })();
 
@@ -544,9 +557,10 @@ ClockLoad.show();
             };
 
             applyQuality();
-            $("loader").hidden = true;
             ClockLoad.hide();
-            showBar();
+            $("loader").classList.add("clock-gone");
+            setTimeout(() => { $("loader").hidden = true; }, 300);
+            setTimeout(showBar, 1400);
             cv.focus();
             getRest();
         }
